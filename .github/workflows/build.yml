@@ -1,0 +1,129 @@
+# Builds the Windows program from the game's own (private) repository and
+# publishes it here as a Release. The download page links to
+# releases/latest/download/..., and the installed program reads latest.yml off
+# the newest release to update itself.
+#
+# **It runs here, not in the game's repository, because this one is public.**
+# GitHub's standard runners cost a public repository nothing; the private one
+# pays for every minute, a Windows minute twice, and in December 2026 it ran
+# out of them and the download stood still at 0.48.390 for as long as nothing
+# started. The game's source never lands in this repository: it is checked out
+# onto the runner, built, and only the finished program is published.
+#
+# What is public here is this run's log. It shows the build's file names and
+# sizes (the same files the website already serves), not the source.
+#
+# Needs one secret in this repository, GAME_REPO_TOKEN: a fine-grained personal
+# access token with Contents: read on the game's repository and nothing else.
+# Publishing uses this repository's own token (permissions below).
+name: Build download
+
+on:
+  schedule:
+    - cron: '23 * * * *' # hourly: a look that finds no new version is seconds on Linux
+  workflow_dispatch:
+
+env:
+  GAME_REPO: Corvick/Corvicks-Covid-Contingency
+
+permissions:
+  contents: write
+
+# One build at a time, and nothing running is cancelled, so a release is never
+# left half published.
+concurrency:
+  group: desktop-build
+  cancel-in-progress: false
+
+jobs:
+  # Which version the game's main says, and whether it is out already. On
+  # Linux: an hour with nothing new should not start a Windows runner.
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      v: ${{ steps.ver.outputs.v }}
+      skip: ${{ steps.seen.outputs.skip }}
+    steps:
+      - name: Is the token there
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.GAME_REPO_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::The secret GAME_REPO_TOKEN is not set in this repository, so the game cannot be read."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GAME_REPO }}
+          token: ${{ secrets.GAME_REPO_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: shared/constants.ts
+          sparse-checkout-cone-mode: false
+
+      - name: Read GAME_VERSION
+        id: ver
+        shell: bash
+        run: echo "v=$(grep -oP "GAME_VERSION = '\K[^']+" shared/constants.ts)" >> "$GITHUB_OUTPUT"
+
+      - name: Skip if this version is already released
+        id: seen
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${{ steps.ver.outputs.v }}"
+          if [ -z "$v" ]; then
+            echo "::error::GAME_VERSION was not found in shared/constants.ts"
+            exit 1
+          fi
+          # A draft does not count: only a published release is a download.
+          if [ "$(gh release view "v$v" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" = "false" ]; then
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+          fi
+
+  windows:
+    needs: version
+    if: needs.version.outputs.skip != '1'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GAME_REPO }}
+          token: ${{ secrets.GAME_REPO_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 50 # the build stamp asks git for the commit and date
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build
+        working-directory: desktop
+        run: |
+          npm install
+          npm run dist
+
+      # The version built is the one checked out just now, which may be newer
+      # than the one the first job read a few minutes ago.
+      - name: Read the version that was built
+        id: built
+        shell: bash
+        run: echo "v=$(grep -oP "GAME_VERSION = '\K[^']+" shared/constants.ts)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.built.outputs.v }}
+          target_commitish: main
+          name: Desktop v${{ steps.built.outputs.v }}
+          make_latest: true
+          fail_on_unmatched_files: true
+          # latest.yml and the blockmap are what the installed program reads to
+          # update itself (electron-updater); the page links to the two .exe.
+          files: |
+            desktop/release/CCC-Setup.exe
+            desktop/release/CCC-Setup.exe.blockmap
+            desktop/release/latest.yml
+            desktop/release/CCC-Portable.exe
